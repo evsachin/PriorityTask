@@ -7,7 +7,9 @@ import {
   Settings,
   PanelLeftClose,
   PanelLeftOpen,
+  LogOut,
 } from 'lucide-react';
+import { useAuth } from '../../context/AuthContext';
 import { useApp } from '../../context/AppContext';
 import { ThemeToggle } from '../common/ThemeToggle';
 
@@ -20,8 +22,17 @@ const NAV_ITEMS = [
 ];
 
 export function Sidebar() {
+  const { user, signOut, authActionLoading } = useAuth();
   const { settings, toggleSidebarCollapsed, priorityStats, checklist } = useApp();
   const collapsed = Boolean(settings.sidebarCollapsed);
+
+  const displayName =
+    user?.user_metadata?.full_name ||
+    user?.user_metadata?.name ||
+    user?.email?.split('@')[0] ||
+    'Account';
+  const avatarUrl = user?.user_metadata?.avatar_url || user?.user_metadata?.picture || '';
+  const initial = displayName.charAt(0).toUpperCase();
 
   const pendingPriority =
     priorityStats.importantRemaining + priorityStats.unimportantRemaining;
@@ -144,6 +155,60 @@ export function Sidebar() {
         }`}
         style={{ borderTop: '1px solid var(--divider-subtle)' }}
       >
+        {user && (
+          <div
+            className={`flex items-center rounded-[10px] ${
+              collapsed ? 'flex-col gap-2 py-1' : 'gap-2.5 px-2 py-1.5'
+            }`}
+          >
+            {avatarUrl ? (
+              <img
+                src={avatarUrl}
+                alt={displayName}
+                className="h-7 w-7 rounded-full shrink-0 object-cover"
+                referrerPolicy="no-referrer"
+              />
+            ) : (
+              <span
+                className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-xs font-semibold"
+                style={{
+                  backgroundColor: 'var(--unimportant-soft)',
+                  color: 'var(--unimportant-accent)',
+                }}
+              >
+                {initial}
+              </span>
+            )}
+            {!collapsed && (
+              <div className="min-w-0 flex-1">
+                <p
+                  className="text-xs font-medium truncate"
+                  style={{ color: 'var(--text-primary)' }}
+                >
+                  {displayName}
+                </p>
+                {user.email && (
+                  <p
+                    className="text-[11px] truncate"
+                    style={{ color: 'var(--text-muted)' }}
+                  >
+                    {user.email}
+                  </p>
+                )}
+              </div>
+            )}
+            <button
+              type="button"
+              onClick={signOut}
+              disabled={authActionLoading}
+              className="ff-icon-btn h-8 w-8 shrink-0 disabled:opacity-50"
+              aria-label="Sign out"
+              title="Sign out"
+            >
+              <LogOut className="h-4 w-4" />
+            </button>
+          </div>
+        )}
         <ThemeToggle showLabel={!collapsed} className={collapsed ? 'w-10 h-10 !p-0' : 'w-full py-2'} />
         {collapsed && (
           <button

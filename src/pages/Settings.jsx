@@ -8,13 +8,20 @@ import {
   Info,
   CheckCircle2,
   AlertCircle,
+  Cloud,
+  LogOut,
+  RefreshCw,
+  WifiOff,
+  Loader2,
 } from 'lucide-react';
+import { useAuth } from '../context/AuthContext';
 import { useApp } from '../context/AppContext';
 import { Header } from '../components/layout/Header';
 import { ConfirmDialog } from '../components/common/ConfirmDialog';
 import { getLocalDateKey } from '../utils/dateUtils';
 
 export function Settings() {
+  const { user, signOut, authActionLoading } = useAuth();
   const {
     theme,
     setTheme,
@@ -23,11 +30,23 @@ export function Settings() {
     exportData,
     importData,
     clearAllData,
+    isOnline,
+    syncState,
+    lastSyncedAt,
+    retrySync,
   } = useApp();
 
   const fileInputRef = useRef(null);
   const [status, setStatus] = useState(null); // { type: 'success' | 'error', message: string }
   const [showClearConfirm, setShowClearConfirm] = useState(false);
+
+  const displayName =
+    user?.user_metadata?.full_name ||
+    user?.user_metadata?.name ||
+    user?.email?.split('@')[0] ||
+    'User';
+  const avatarUrl = user?.user_metadata?.avatar_url || user?.user_metadata?.picture || '';
+  const initial = displayName.charAt(0).toUpperCase();
 
   const handleExport = () => {
     try {
@@ -54,11 +73,11 @@ export function Settings() {
     if (!file) return;
 
     const reader = new FileReader();
-    reader.onload = () => {
+    reader.onload = async () => {
       try {
         const parsed = JSON.parse(String(reader.result));
-        importData(parsed);
-        setStatus({ type: 'success', message: 'Data imported successfully.' });
+        await importData(parsed);
+        setStatus({ type: 'success', message: 'Data imported and synced to Supabase.' });
       } catch (err) {
         setStatus({
           type: 'error',
@@ -75,10 +94,17 @@ export function Settings() {
     reader.readAsText(file);
   };
 
-  const handleClearAll = () => {
-    clearAllData();
+  const handleClearAll = async () => {
     setShowClearConfirm(false);
-    setStatus({ type: 'success', message: 'All FocusFlow data has been cleared.' });
+    try {
+      await clearAllData();
+      setStatus({ type: 'success', message: 'All FocusFlow cloud data has been cleared.' });
+    } catch (err) {
+      setStatus({
+        type: 'error',
+        message: err?.message || 'Failed to clear cloud data. Please try again.',
+      });
+    }
   };
 
   return (
@@ -114,6 +140,127 @@ export function Settings() {
       )}
 
       <div className="flex flex-col gap-5">
+        {/* Account & Cloud Sync Section */}
+        <section className="ff-surface rounded-2xl p-5">
+          <div className="flex items-center justify-between gap-3 mb-4">
+            <div className="flex items-center gap-2">
+              <Cloud className="h-4 w-4" style={{ color: 'var(--unimportant-accent)' }} />
+              <h2 className="text-sm font-semibold" style={{ color: 'var(--text-primary)' }}>
+                Account &amp; Cloud Sync
+              </h2>
+            </div>
+
+            <span
+              className="inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11px] font-semibold"
+              style={{
+                backgroundColor: !isOnline
+                  ? 'var(--warning-soft)'
+                  : syncState === 'error'
+                    ? 'var(--important-soft)'
+                    : syncState === 'syncing' || syncState === 'loading' || syncState === 'migrating'
+                      ? 'var(--unimportant-soft)'
+                      : 'var(--success-soft)',
+                color: !isOnline
+                  ? 'var(--warning-accent)'
+                  : syncState === 'error'
+                    ? 'var(--important-accent)'
+                    : syncState === 'syncing' || syncState === 'loading' || syncState === 'migrating'
+                      ? 'var(--unimportant-accent)'
+                      : 'var(--success-accent)',
+              }}
+            >
+              {!isOnline ? (
+                <>
+                  <WifiOff className="h-3 w-3" />
+                  <span>Offline</span>
+                </>
+              ) : syncState === 'syncing' || syncState === 'loading' || syncState === 'migrating' ? (
+                <>
+                  <Loader2 className="h-3 w-3 animate-spin" />
+                  <span>Syncing</span>
+                </>
+              ) : syncState === 'error' ? (
+                <>
+                  <AlertCircle className="h-3 w-3" />
+                  <span>Sync error</span>
+                </>
+              ) : (
+                <>
+                  <CheckCircle2 className="h-3 w-3" />
+                  <span>Synced</span>
+                </>
+              )}
+            </span>
+          </div>
+
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+            <div className="flex items-center gap-3 min-w-0">
+              {avatarUrl ? (
+                <img
+                  src={avatarUrl}
+                  alt={displayName}
+                  className="h-10 w-10 rounded-full shrink-0 object-cover"
+                  referrerPolicy="no-referrer"
+                />
+              ) : (
+                <span
+                  className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full text-sm font-semibold"
+                  style={{
+                    backgroundColor: 'var(--unimportant-soft)',
+                    color: 'var(--unimportant-accent)',
+                  }}
+                >
+                  {initial}
+                </span>
+              )}
+              <div className="min-w-0">
+                <p
+                  className="text-sm font-semibold truncate"
+                  style={{ color: 'var(--text-primary)' }}
+                >
+                  {displayName}
+                </p>
+                {user?.email && (
+                  <p className="text-xs truncate" style={{ color: 'var(--text-secondary)' }}>
+                    {user.email}
+                  </p>
+                )}
+                {lastSyncedAt && (
+                  <p className="text-[11px] mt-0.5" style={{ color: 'var(--text-muted)' }}>
+                    Last synced at{' '}
+                    {lastSyncedAt.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                  </p>
+                )}
+              </div>
+            </div>
+
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={retrySync}
+                disabled={!isOnline || syncState === 'loading' || syncState === 'syncing'}
+                className="ff-btn-secondary inline-flex items-center gap-1.5 rounded-[10px] px-3 py-2 text-xs font-medium cursor-pointer disabled:opacity-50"
+              >
+                <RefreshCw
+                  className={`h-3.5 w-3.5 ${
+                    syncState === 'loading' || syncState === 'syncing' ? 'animate-spin' : ''
+                  }`}
+                />
+                <span>Sync Now</span>
+              </button>
+              <button
+                type="button"
+                onClick={signOut}
+                disabled={authActionLoading}
+                className="ff-btn-secondary inline-flex items-center gap-1.5 rounded-[10px] px-3 py-2 text-xs font-medium cursor-pointer disabled:opacity-50"
+              >
+                <LogOut className="h-3.5 w-3.5" />
+                <span>Sign Out</span>
+              </button>
+            </div>
+          </div>
+        </section>
+
         {/* Theme Section */}
         <section className="ff-surface rounded-2xl p-5">
           <h2 className="text-sm font-semibold mb-1" style={{ color: 'var(--text-primary)' }}>
@@ -168,7 +315,7 @@ export function Settings() {
             Data Backup &amp; Storage
           </h2>
           <p className="text-xs mb-4" style={{ color: 'var(--text-secondary)' }}>
-            All data is stored locally in your browser. Export a JSON backup anytime to keep your tasks and checklist history safe.
+            All data is securely stored in Supabase PostgreSQL and synced across your devices. Export a JSON backup anytime for an extra copy.
           </p>
 
           <div className="flex flex-col sm:flex-row gap-3 mb-4">
@@ -290,7 +437,7 @@ export function Settings() {
       <ConfirmDialog
         open={showClearConfirm}
         title="Clear all FocusFlow data?"
-        description="This action permanently deletes all priority tasks, checklist items, categories, and history records from this browser. Export a backup first if you might need them."
+        description="This action permanently deletes all priority tasks, checklist items, categories, and history records from your cloud account across all devices. Export a backup first if you might need them."
         confirmLabel="Yes, clear everything"
         danger
         onConfirm={handleClearAll}
