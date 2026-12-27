@@ -1,6 +1,4 @@
-import { useState, useEffect, useMemo, useCallback } from 'react';
-import { useLocalStorage } from './useLocalStorage';
-import { STORAGE_KEYS } from '../utils/storage';
+import { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { getLocalDateKey, msUntilNextMidnight } from '../utils/dateUtils';
 import {
   createId,
@@ -13,32 +11,77 @@ import {
   sanitizeHistoryData,
 } from '../utils/taskUtils';
 
+const EMPTY_CHECKLIST = {
+  categories: [{ id: 'cat-general', name: 'General', order: 0 }],
+  items: [],
+};
+
+/**
+ * Build an accurate snapshot record for a specific day.
+ */
+export function buildDayRecord(dateKey, itemsList, categoriesList, completedIds) {
+  const catNames = {};
+  categoriesList.forEach((c) => {
+    catNames[c.id] = c.name;
+  });
+  const dayItems = getItemsForDate(itemsList, dateKey);
+  const uniqueCompleted = [...new Set(completedIds)].filter((id) =>
+    dayItems.some((item) => item.id === id)
+  );
+  const completedSet = new Set(uniqueCompleted);
+  const stats = computeChecklistStats(dayItems, uniqueCompleted);
+
+  return {
+    date: dateKey,
+    completedIds: uniqueCompleted,
+    totalCount: stats.total,
+    completedCount: stats.completed,
+    percentage: stats.percentage,
+    itemsSnapshot: dayItems.map((item) => ({
+      id: item.id,
+      categoryId: item.categoryId,
+      categoryName: catNames[item.categoryId] || 'General',
+      title: item.title,
+      time: item.time || '',
+      notes: item.notes || '',
+      recurring: item.recurring !== false,
+      completed: completedSet.has(item.id),
+    })),
+  };
+}
+
 /**
  * Manage Daily Checklist items, categories, daily reset at local midnight,
- * and persistent per-day history records.
+ * and persistent per-day history records backed by cloud sync callbacks.
  */
-export function useDailyChecklist() {
+export function useDailyChecklist({
+  checklistData,
+  historyData,
+  isHydrated,
+  onAddCategory,
+  onUpdateCategory,
+  onDeleteCategory,
+  onAddItem,
+  onUpdateItem,
+  onDeleteItem,
+  onSyncItemsOrder,
+  onToggleCompletion,
+  onUpsertTodayHistory,
+  onResetToDefault,
+  onReplaceChecklistAndHistory,
+  onClearChecklist,
+}) {
   const [todayKey, setTodayKey] = useState(() => getLocalDateKey());
+  const lastSyncedSignatureRef = useRef('');
 
-  const [rawChecklist, setRawChecklist] = useLocalStorage(
-    STORAGE_KEYS.DAILY_CHECKLIST,
-    () => createDefaultChecklistData(getLocalDateKey())
-  );
-
-  const [rawHistory, setRawHistory] = useLocalStorage(
-    STORAGE_KEYS.DAILY_HISTORY,
-    {}
-  );
-
-  // Normalize safely in case localStorage was manually edited or corrupted
   const checklist = useMemo(
-    () => sanitizeChecklistData(rawChecklist, todayKey),
-    [rawChecklist, todayKey]
+    () => sanitizeChecklistData(checklistData || EMPTY_CHECKLIST, todayKey),
+    [checklistData, todayKey]
   );
 
   const history = useMemo(
-    () => sanitizeHistoryData(rawHistory),
-    [rawHistory]
+    () => sanitizeHistoryData(historyData || {}),
+    [historyData]
   );
 
   // Detect local midnight rollover (timer + tab visibility/focus wakeup)
@@ -93,114 +136,82 @@ export function useDailyChecklist() {
     [todayItems, todayCompletedIds]
   );
 
-  // Helper to build an accurate snapshot record for a specific day
-  const buildDayRecord = useCallback(
-    (dateKey, itemsList, categoriesList, completedIds) => {
-      const catNames = {};
-      categoriesList.forEach((c) => {
-        catNames[c.id] = c.name;
-      });
-      const dayItems = getItemsForDate(itemsList, dateKey);
-      const uniqueCompleted = [...new Set(completedIds)].filter((id) =>
-        dayItems.some((item) => item.id === id)
-      );
-      const completedSet = new Set(uniqueCompleted);
-      const stats = computeChecklistStats(dayItems, uniqueCompleted);
-
-      return {
-        date: dateKey,
-        completedIds: uniqueCompleted,
-        totalCount: stats.total,
-        completedCount: stats.completed,
-        percentage: stats.percentage,
-        itemsSnapshot: dayItems.map((item) => ({
-          id: item.id,
-          categoryId: item.categoryId,
-          categoryName: catNames[item.categoryId] || 'General',
-          title: item.title,
-          time: item.time || '',
-          notes: item.notes || '',
-          recurring: item.recurring !== false,
-          completed: completedSet.has(item.id),
-        })),
-      };
-    },
-    []
-  );
-
-  // Ensure today has an up-to-date record in history without wiping past dates
+  // Reset signature when signed out so next sign-in syncs cleanly
   useEffect(() => {
-    setRawHistory((prev) => {
-      const safePrev = sanitizeHistoryData(prev);
-      const existing = safePrev[todayKey];
-      const nextRecord = buildDayRecord(
-        todayKey,
-        checklist.items,
-        categories,
-        existing?.completedIds || []
-      );
+    if (!isHydrated) {
+      lastSyncedSignatureRef.current = '';
+    }
+  }, [isHydrated]);
 
-      if (
-        existing &&
-        existing.totalCount === nextRecord.totalCount &&
-        existing.completedCount === nextRecord.completedCount &&
-        existing.percentage === nextRecord.percentage &&
-        JSON.stringify(existing.completedIds) === JSON.stringify(nextRecord.completedIds) &&
-        JSON.stringify(existing.itemsSnapshot) === JSON.stringify(nextRecord.itemsSnapshot)
-      ) {
-        return prev;
-      }
+  // Keep today's snapshot record up-to-date in Supabase when it genuinely changes
+  useEffect(() => {
+    if (!isHydrated) return;
 
-      return {
-        ...safePrev,
-        [todayKey]: nextRecord,
-      };
-    });
-  }, [todayKey, checklist.items, categories, buildDayRecord, setRawHistory]);
+    const existing = history[todayKey];
+    const nextRecord = buildDayRecord(
+      todayKey,
+      checklist.items,
+      categories,
+      existing?.completedIds || []
+    );
+
+    const nextSig = JSON.stringify(nextRecord);
+    const existingSig = existing ? JSON.stringify(existing) : '';
+
+    if (existingSig === nextSig) {
+      lastSyncedSignatureRef.current = nextSig;
+      return;
+    }
+
+    if (lastSyncedSignatureRef.current === nextSig) {
+      return;
+    }
+
+    lastSyncedSignatureRef.current = nextSig;
+    onUpsertTodayHistory?.(todayKey, nextRecord);
+  }, [isHydrated, todayKey, checklist.items, categories, history, onUpsertTodayHistory]);
 
   const toggleItemCompletion = useCallback(
     (itemId, dateKey = todayKey) => {
-      setRawHistory((prev) => {
-        const safePrev = sanitizeHistoryData(prev);
-        const existing = safePrev[dateKey];
-        const currentIds = new Set(existing?.completedIds || []);
-        if (currentIds.has(itemId)) {
-          currentIds.delete(itemId);
-        } else {
-          currentIds.add(itemId);
-        }
+      const existing = history[dateKey];
+      const currentIds = new Set(existing?.completedIds || []);
+      if (currentIds.has(itemId)) {
+        currentIds.delete(itemId);
+      } else {
+        currentIds.add(itemId);
+      }
 
-        const updatedIds = [...currentIds];
+      const updatedIds = [...currentIds];
+      let nextRecord;
 
-        // If toggling a past date that has a snapshot, update snapshot cleanly
-        if (dateKey !== todayKey && existing?.itemsSnapshot) {
-          const snapshotItems = existing.itemsSnapshot.map((item) => ({
-            ...item,
-            completed: currentIds.has(item.id),
-          }));
-          const completedCount = snapshotItems.filter((i) => i.completed).length;
-          const totalCount = snapshotItems.length;
-          return {
-            ...safePrev,
-            [dateKey]: {
-              ...existing,
-              date: dateKey,
-              completedIds: snapshotItems.filter((i) => i.completed).map((i) => i.id),
-              totalCount,
-              completedCount,
-              percentage: totalCount === 0 ? 0 : Math.round((completedCount / totalCount) * 100),
-              itemsSnapshot: snapshotItems,
-            },
-          };
-        }
-
-        return {
-          ...safePrev,
-          [dateKey]: buildDayRecord(dateKey, checklist.items, categories, updatedIds),
+      // If toggling a past date that has a snapshot, update snapshot cleanly
+      if (dateKey !== todayKey && existing?.itemsSnapshot) {
+        const snapshotItems = existing.itemsSnapshot.map((item) => ({
+          ...item,
+          completed: currentIds.has(item.id),
+        }));
+        const completedCount = snapshotItems.filter((i) => i.completed).length;
+        const totalCount = snapshotItems.length;
+        nextRecord = {
+          ...existing,
+          date: dateKey,
+          completedIds: snapshotItems.filter((i) => i.completed).map((i) => i.id),
+          totalCount,
+          completedCount,
+          percentage: totalCount === 0 ? 0 : Math.round((completedCount / totalCount) * 100),
+          itemsSnapshot: snapshotItems,
         };
-      });
+      } else {
+        nextRecord = buildDayRecord(dateKey, checklist.items, categories, updatedIds);
+      }
+
+      if (dateKey === todayKey) {
+        lastSyncedSignatureRef.current = JSON.stringify(nextRecord);
+      }
+
+      onToggleCompletion?.(dateKey, nextRecord);
     },
-    [todayKey, checklist.items, categories, buildDayRecord, setRawHistory]
+    [todayKey, history, checklist.items, categories, onToggleCompletion]
   );
 
   const addChecklistItem = useCallback(
@@ -223,107 +234,88 @@ export function useDailyChecklist() {
         ...(recurring ? {} : { targetDate: todayKey }),
       };
 
-      setRawChecklist((prev) => {
-        const safe = sanitizeChecklistData(prev, todayKey);
-        return {
-          ...safe,
-          items: [...safe.items, newItem],
-        };
-      });
-
+      onAddItem?.(newItem, todayKey);
       return newItem;
     },
-    [categories, todayKey, setRawChecklist]
+    [categories, todayKey, onAddItem]
   );
 
   const updateChecklistItem = useCallback(
     (itemId, updates) => {
-      setRawChecklist((prev) => {
-        const safe = sanitizeChecklistData(prev, todayKey);
-        return {
-          ...safe,
-          items: safe.items.map((item) => {
-            if (item.id !== itemId) return item;
-            const nextRecurring =
-              updates.recurring !== undefined ? Boolean(updates.recurring) : item.recurring;
-            return {
-              ...item,
-              title:
-                updates.title !== undefined
-                  ? updates.title.trim().slice(0, 160) || item.title
-                  : item.title,
-              categoryId: updates.categoryId || item.categoryId,
-              time: updates.time !== undefined ? updates.time : item.time,
-              notes:
-                updates.notes !== undefined
-                  ? updates.notes.trim().slice(0, 300)
-                  : item.notes,
-              recurring: nextRecurring,
-              targetDate: nextRecurring ? undefined : (item.targetDate || todayKey),
-            };
-          }),
-        };
-      });
+      const current = checklist.items.find((item) => item.id === itemId);
+      if (!current) return;
+
+      const nextRecurring =
+        updates.recurring !== undefined ? Boolean(updates.recurring) : current.recurring;
+
+      const nextItem = {
+        ...current,
+        title:
+          updates.title !== undefined
+            ? updates.title.trim().slice(0, 160) || current.title
+            : current.title,
+        categoryId: updates.categoryId || current.categoryId,
+        time: updates.time !== undefined ? updates.time : current.time,
+        notes:
+          updates.notes !== undefined
+            ? updates.notes.trim().slice(0, 300)
+            : current.notes,
+        recurring: nextRecurring,
+        ...(nextRecurring ? {} : { targetDate: current.targetDate || todayKey }),
+      };
+      if (nextRecurring) {
+        delete nextItem.targetDate;
+      }
+
+      onUpdateItem?.(nextItem, todayKey);
     },
-    [todayKey, setRawChecklist]
+    [checklist.items, todayKey, onUpdateItem]
   );
 
   const deleteChecklistItem = useCallback(
     (itemId) => {
-      setRawChecklist((prev) => {
-        const safe = sanitizeChecklistData(prev, todayKey);
-        return {
-          ...safe,
-          items: safe.items.filter((item) => item.id !== itemId),
-        };
-      });
+      onDeleteItem?.(itemId);
     },
-    [todayKey, setRawChecklist]
+    [onDeleteItem]
   );
 
   const moveChecklistItem = useCallback(
     (itemId, direction) => {
-      setRawChecklist((prev) => {
-        const safe = sanitizeChecklistData(prev, todayKey);
-        const target = safe.items.find((i) => i.id === itemId);
-        if (!target) return safe;
-        const nextItems = moveItemInGroup(
-          safe.items,
-          itemId,
-          direction,
-          (item) => item.categoryId === target.categoryId
-        );
-        return { ...safe, items: nextItems };
-      });
+      const target = checklist.items.find((i) => i.id === itemId);
+      if (!target) return;
+      const nextItems = moveItemInGroup(
+        checklist.items,
+        itemId,
+        direction,
+        (item) => item.categoryId === target.categoryId
+      );
+      if (nextItems === checklist.items) return;
+      onSyncItemsOrder?.(nextItems, todayKey);
     },
-    [todayKey, setRawChecklist]
+    [checklist.items, todayKey, onSyncItemsOrder]
   );
 
   const reorderChecklistItem = useCallback(
     (draggedId, targetId, targetCategoryId, position = 'before') => {
-      setRawChecklist((prev) => {
-        const safe = sanitizeChecklistData(prev, todayKey);
-        const dragged = safe.items.find((i) => i.id === draggedId);
-        if (!dragged) return safe;
+      const dragged = checklist.items.find((i) => i.id === draggedId);
+      if (!dragged) return;
 
-        // If dropped onto a different category (with or without target item)
-        const updatedItems = safe.items.map((item) =>
-          item.id === draggedId ? { ...item, categoryId: targetCategoryId } : item
-        );
+      const updatedItems = checklist.items.map((item) =>
+        item.id === draggedId ? { ...item, categoryId: targetCategoryId } : item
+      );
 
-        if (!targetId || draggedId === targetId) {
-          if (dragged.categoryId === targetCategoryId) return safe;
-          const withoutDragged = updatedItems.filter((i) => i.id !== draggedId);
-          return { ...safe, items: [...withoutDragged, { ...dragged, categoryId: targetCategoryId }] };
-        }
+      let nextItems;
+      if (!targetId || draggedId === targetId) {
+        if (dragged.categoryId === targetCategoryId) return;
+        const withoutDragged = updatedItems.filter((i) => i.id !== draggedId);
+        nextItems = [...withoutDragged, { ...dragged, categoryId: targetCategoryId }];
+      } else {
+        nextItems = reorderList(updatedItems, draggedId, targetId, position);
+      }
 
-        return {
-          ...safe,
-          items: reorderList(updatedItems, draggedId, targetId, position),
-        };
-      });
+      onSyncItemsOrder?.(nextItems, todayKey);
     },
-    [todayKey, setRawChecklist]
+    [checklist.items, todayKey, onSyncItemsOrder]
   );
 
   const addCategory = useCallback(
@@ -335,73 +327,53 @@ export function useDailyChecklist() {
         name: trimmed.slice(0, 60),
         order: categories.length,
       };
-      setRawChecklist((prev) => {
-        const safe = sanitizeChecklistData(prev, todayKey);
-        return {
-          ...safe,
-          categories: [...safe.categories, newCategory],
-        };
-      });
+      onAddCategory?.(newCategory);
       return newCategory;
     },
-    [categories.length, todayKey, setRawChecklist]
+    [categories.length, onAddCategory]
   );
 
   const updateCategory = useCallback(
     (categoryId, name) => {
       const trimmed = name.trim();
       if (!trimmed) return;
-      setRawChecklist((prev) => {
-        const safe = sanitizeChecklistData(prev, todayKey);
-        return {
-          ...safe,
-          categories: safe.categories.map((cat) =>
-            cat.id === categoryId ? { ...cat, name: trimmed.slice(0, 60) } : cat
-          ),
-        };
-      });
+      onUpdateCategory?.(categoryId, trimmed.slice(0, 60));
     },
-    [todayKey, setRawChecklist]
+    [onUpdateCategory]
   );
 
   const deleteCategory = useCallback(
     (categoryId) => {
-      setRawChecklist((prev) => {
-        const safe = sanitizeChecklistData(prev, todayKey);
-        if (safe.categories.length <= 1) return safe;
-        const remainingCategories = safe.categories
-          .filter((cat) => cat.id !== categoryId)
-          .map((cat, idx) => ({ ...cat, order: idx }));
-        const remainingItems = safe.items.filter((item) => item.categoryId !== categoryId);
-        return {
-          categories: remainingCategories,
-          items: remainingItems,
-        };
-      });
+      if (categories.length <= 1) return;
+      const remainingCategories = categories
+        .filter((cat) => cat.id !== categoryId)
+        .map((cat, idx) => ({ ...cat, order: idx }));
+      const remainingItems = checklist.items.filter((item) => item.categoryId !== categoryId);
+      onDeleteCategory?.(categoryId, remainingCategories, remainingItems);
     },
-    [todayKey, setRawChecklist]
+    [categories, checklist.items, onDeleteCategory]
   );
 
   const resetToDefaultChecklist = useCallback(() => {
-    setRawChecklist(createDefaultChecklistData(todayKey));
-  }, [todayKey, setRawChecklist]);
+    const defaults = createDefaultChecklistData(todayKey);
+    onResetToDefault?.(defaults, todayKey);
+  }, [todayKey, onResetToDefault]);
 
   const replaceChecklistAndHistory = useCallback(
     (nextChecklist, nextHistory) => {
-      setRawChecklist(sanitizeChecklistData(nextChecklist, todayKey));
-      setRawHistory(sanitizeHistoryData(nextHistory));
+      return onReplaceChecklistAndHistory?.(
+        sanitizeChecklistData(nextChecklist, todayKey),
+        sanitizeHistoryData(nextHistory),
+        todayKey
+      );
     },
-    [todayKey, setRawChecklist, setRawHistory]
+    [todayKey, onReplaceChecklistAndHistory]
   );
 
   const clearChecklistData = useCallback(() => {
-    const emptyChecklist = {
-      categories: [{ id: 'cat-general', name: 'General', order: 0 }],
-      items: [],
-    };
-    setRawChecklist(emptyChecklist);
-    setRawHistory({});
-  }, [setRawChecklist, setRawHistory]);
+    lastSyncedSignatureRef.current = '';
+    onClearChecklist?.();
+  }, [onClearChecklist]);
 
   /**
    * Retrieve the detailed record for any dateKey (past or today).
@@ -418,10 +390,9 @@ export function useDailyChecklist() {
         return existing;
       }
 
-      // Fallback if older imported record lacks snapshot
       return buildDayRecord(dateKey, checklist.items, categories, existing.completedIds || []);
     },
-    [todayKey, checklist.items, categories, todayCompletedIds, history, buildDayRecord]
+    [todayKey, checklist.items, categories, todayCompletedIds, history]
   );
 
   const sortedHistoryDates = useMemo(

@@ -1,8 +1,9 @@
 import { useState, useEffect, useCallback } from 'react';
-import { STORAGE_KEYS, readRawStorage, writeStorage } from '../utils/storage';
+import { STORAGE_KEYS, readRawStorage } from '../utils/storage';
 
 /**
- * Manage FocusFlow dark / light theme persisted in focusflow_theme.
+ * Manage FocusFlow dark / light theme.
+ * Initial read checks any pre-migration local value; persistence is handled by AppContext (Supabase).
  */
 export function useTheme() {
   const [theme, setThemeState] = useState(() => {
@@ -12,7 +13,6 @@ export function useTheme() {
 
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme);
-    writeStorage(STORAGE_KEYS.THEME, theme);
 
     const meta = document.getElementById('theme-color-meta');
     if (meta) {

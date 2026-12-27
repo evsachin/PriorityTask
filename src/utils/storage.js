@@ -7,7 +7,7 @@ export const STORAGE_KEYS = {
 };
 
 // Legacy keys from the original standalone HTML app for seamless migration
-const LEGACY_KEYS = {
+export const LEGACY_KEYS = {
   THEME: 'priority_tasks_theme_v1',
   PRIORITY_TASKS: 'priority_tasks_v1',
 };
@@ -99,8 +99,24 @@ export function clearAllFocusFlowData() {
 
 /**
  * Collect all FocusFlow data for JSON export.
+ * Accepts live state snapshot (from Supabase/React state); falls back to localStorage.
  */
-export function buildExportPayload() {
+export function buildExportPayload(snapshot) {
+  if (snapshot && typeof snapshot === 'object') {
+    return {
+      app: 'FocusFlow',
+      version: 1,
+      exportedAt: new Date().toISOString(),
+      data: {
+        [STORAGE_KEYS.THEME]: snapshot.theme === 'light' ? 'light' : 'dark',
+        [STORAGE_KEYS.PRIORITY_TASKS]: snapshot.tasks ?? [],
+        [STORAGE_KEYS.DAILY_CHECKLIST]: snapshot.checklist ?? null,
+        [STORAGE_KEYS.DAILY_HISTORY]: snapshot.history ?? {},
+        [STORAGE_KEYS.SETTINGS]: snapshot.settings ?? {},
+      },
+    };
+  }
+
   const rawTheme = readRawStorage(STORAGE_KEYS.THEME, 'dark');
   const theme = rawTheme === 'light' ? 'light' : 'dark';
 
